@@ -269,7 +269,7 @@ fn run() -> Result<(), DunkError> {
 fn wait_local(client: &Client) -> Result<(), DunkError> {
     if let Client::Local(e) = client {
         loop {
-            let s = e.service.stats()?;
+            let s = e.service().stats()?;
             if s["queue"]["queued"].as_i64().unwrap_or(0)
                 + s["queue"]["leased"].as_i64().unwrap_or(0)
                 == 0
@@ -329,13 +329,13 @@ fn serve(
         );
     }
     let token = token()?;
-    engine.service.start()?;
+    engine.service().start()?;
     let stop = Arc::new(AtomicBool::new(false));
     let scanner=home.map(|home|{let e=engine.clone();let stop=stop.clone();std::thread::spawn(move||{let mut seen=std::collections::HashMap::new();while !stop.load(Ordering::Relaxed){match backfill::memory_sources(&home){Ok(paths)=>for path in paths{if stop.load(Ordering::Relaxed){break;}let signature=source_signature(&path);
                 if seen.get(&path)==Some(&signature){continue;}
-                let pending=e.service.read_pool().with(|db|db.query_row("SELECT COUNT(*) FROM ingest_queue q JOIN sources s ON s.id=q.source_id WHERE s.path=? AND q.state IN ('queued','leased')",[path.to_string_lossy().as_ref()],|r|r.get::<_,i64>(0)).map_err(sheep_recall::db::map_sqlite));
+                let pending=e.service().read_pool().with(|db|db.query_row("SELECT COUNT(*) FROM ingest_queue q JOIN sources s ON s.id=q.source_id WHERE s.path=? AND q.state IN ('queued','leased')",[path.to_string_lossy().as_ref()],|r|r.get::<_,i64>(0)).map_err(sheep_recall::db::map_sqlite));
                 if !matches!(pending,Ok(0)){continue;}
-                match e.service.enqueue_discovered(&path.to_string_lossy()){Ok(_)=>{seen.insert(path,signature);},Err(err)=>eprintln!("discovery: {err}")}
+                match e.service().enqueue_discovered(&path.to_string_lossy()){Ok(_)=>{seen.insert(path,signature);},Err(err)=>eprintln!("discovery: {err}")}
             },Err(err)=>eprintln!("discovery: {err}")};for _ in 0..300{if stop.load(Ordering::Relaxed){break;}std::thread::sleep(Duration::from_millis(100));}}})});
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -363,12 +363,12 @@ fn serve(
     if let Some(thread) = scanner {
         let _ = thread.join();
     }
-    engine.service.stop_and_join()?;
+    engine.service().stop_and_join()?;
     result.map_err(Into::into)
 }
 fn mcp(client: Client) -> Result<(), DunkError> {
     if let Client::Local(engine) = &client {
-        engine.service.start()?;
+        engine.service().start()?;
     }
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {

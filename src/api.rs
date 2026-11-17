@@ -15,10 +15,14 @@ use std::{
 };
 
 pub struct Engine {
-    pub service: Arc<MemoryService>,
+    service: Arc<MemoryService>,
     _lock: File,
 }
 impl Engine {
+    /// Borrow the service without allowing its writer to outlive the owner lock.
+    pub fn service(&self) -> &MemoryService {
+        &self.service
+    }
     pub fn open(path: &Path) -> Result<Self, DunkError> {
         let parent = path
             .parent()

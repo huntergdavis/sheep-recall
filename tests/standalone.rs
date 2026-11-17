@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 fn wait(e: &Engine) {
     let start = Instant::now();
     loop {
-        let s = e.service.stats().unwrap();
+        let s = e.service().stats().unwrap();
         if s["queue"]["queued"] == 0 && s["queue"]["leased"] == 0 {
             assert_eq!(s["queue"]["failed"], 0);
             break;
@@ -55,7 +55,7 @@ fn ingest_browse_export_restore_and_single_owner() {
     )
     .unwrap();
     wait(&e);
-    assert_eq!(e.service.stats().unwrap()["chunks"], 2);
+    assert_eq!(e.service().stats().unwrap()["chunks"], 2);
     let snapshot = dir.path().join("snapshot.db");
     archive::backup(&db, &snapshot).unwrap();
     assert!(archive::backup(&db, &snapshot).is_err());
@@ -78,7 +78,7 @@ fn ingest_browse_export_restore_and_single_owner() {
     );
     drop(e);
     let reopened = Engine::open(&db).unwrap();
-    assert_eq!(reopened.service.stats().unwrap()["chunks"], 2);
+    assert_eq!(reopened.service().stats().unwrap()["chunks"], 2);
 }
 #[test]
 fn import_rejects_invalid_tables_without_publishing_a_database() {
@@ -204,8 +204,8 @@ fn http_auth_remote_cli_and_restart() {
     child.0.kill().unwrap();
     child.0.wait().unwrap();
     let e = Engine::open(&db).unwrap();
-    e.service.start().unwrap();
-    assert_eq!(e.service.status().unwrap()["ok"], true);
+    e.service().start().unwrap();
+    assert_eq!(e.service().status().unwrap()["ok"], true);
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn exclusive_new_owner_recovers_even_unexpired_crash_lease() {
         ingest::claim_next(&mut db, 3600.0).unwrap().unwrap();
     }
     let e = Engine::open(&path).unwrap();
-    e.service.start().unwrap();
+    e.service().start().unwrap();
     wait(&e);
-    assert_eq!(e.service.stats().unwrap()["chunks"], 1);
+    assert_eq!(e.service().stats().unwrap()["chunks"], 1);
 }
