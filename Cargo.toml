@@ -1,0 +1,22 @@
+[package]
+name = "sheep-recall"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Fast local shared memory for coding agents"
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+thiserror = "2"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "macros", "time", "net", "signal"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+regex = "1"
+sha2 = "0.10"
+tracing = "0.1"
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+clap = { version = "4", features = ["derive", "env"] }
+fs2 = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+[dev-dependencies]
+tempfile = "3"
