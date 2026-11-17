@@ -1,0 +1,15 @@
+[Unit]
+Description=Sheep Recall local agent memory
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sheep-recall serve --discover-home %h
+EnvironmentFile=%h/.config/sheep-recall/service.env
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
