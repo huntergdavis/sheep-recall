@@ -285,8 +285,14 @@ fn wait_local(client: &Client) -> Result<(), DunkError> {
     Ok(())
 }
 
+type IngestRequest = (
+    Value,
+    tokio::sync::oneshot::Sender<Result<Value, DunkError>>,
+);
+
 #[derive(Clone)]
 struct HttpState {
+    ingest: tokio::sync::mpsc::Sender<IngestRequest>,
     engine: Arc<Engine>,
     token: String,
 }
@@ -306,7 +312,19 @@ async fn handle(
             axum::Json(json!({"error":"unauthorized"})),
         );
     }
-    match tokio::task::spawn_blocking(move || state.engine.dispatch(&op, &p)).await {
+    let result = if op == "ingest" {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        if state.ingest.send((p, reply)).await.is_err() {
+            Err(())
+        } else {
+            result.await.map_err(|_| ())
+        }
+    } else {
+        tokio::task::spawn_blocking(move || state.engine.dispatch(&op, &p))
+            .await
+            .map_err(|_| ())
+    };
+    match result {
         Ok(Ok(v)) => (StatusCode::OK, axum::Json(v)),
         Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
@@ -340,6 +358,15 @@ fn serve(
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
+    // The SQLite writer requires a standard thread outside every Tokio runtime,
+    // including Tokio's blocking pool. Read requests keep their existing parallelism.
+    let (ingest, mut requests) = tokio::sync::mpsc::channel::<IngestRequest>(32);
+    let ingest_engine = engine.clone();
+    let writer = std::thread::spawn(move || {
+        while let Some((input, reply)) = requests.blocking_recv() {
+            let _ = reply.send(ingest_engine.dispatch("ingest", &input));
+        }
+    });
     let result = runtime.block_on(async {
         let app = axum::Router::new()
             .route("/v1/{operation}", axum::routing::post(handle))
@@ -347,6 +374,7 @@ fn serve(
             .with_state(HttpState {
                 engine: engine.clone(),
                 token,
+                ingest,
             });
         let listener = tokio::net::TcpListener::bind(listen).await?;
         eprintln!("sheep-recall listening on {listen}");
@@ -359,11 +387,14 @@ fn serve(
             })
             .await
     });
+    let writer_result = writer.join();
     stop.store(true, Ordering::Relaxed);
     if let Some(thread) = scanner {
         let _ = thread.join();
     }
     engine.service().stop_and_join()?;
+    writer_result
+        .map_err(|_| DunkError::Unavailable("ingest thread stopped unexpectedly".into()))?;
     result.map_err(Into::into)
 }
 fn mcp(client: Client) -> Result<(), DunkError> {
