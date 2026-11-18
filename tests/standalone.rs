@@ -181,6 +181,55 @@ fn http_auth_remote_cli_and_restart() {
             .status(),
         401
     );
+    let source = dir.path().join("pilot.jsonl");
+    std::fs::write(
+        &source,
+        format!(
+            "{}\n",
+            json!({"session_id":"pilot","role":"user","text":"pilot narwhal","cwd":"/workspace/pilot"})
+        ),
+    )
+    .unwrap();
+    let receipt: Value = http
+        .post(format!("{base}/v1/ingest"))
+        .bearer_auth(token)
+        .json(&json!({"harness":"generic","path":source,"project":"pilot"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(receipt["queue_id"].is_number());
+    let started = Instant::now();
+    loop {
+        let status: Value = http
+            .post(format!("{base}/v1/status"))
+            .bearer_auth(token)
+            .json(&json!({}))
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        if status["chunks"].as_u64().unwrap() > 0 {
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "{status}");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let result: Value = http
+        .post(format!("{base}/v1/search"))
+        .bearer_auth(token)
+        .json(&json!({"query":"narwhal","project":"pilot"}))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(!result["hits"].as_array().unwrap().is_empty(), "{result}");
     let status: Value = http
         .post(format!("{base}/v1/status"))
         .bearer_auth(token)
