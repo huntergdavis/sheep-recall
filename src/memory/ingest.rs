@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::pure::redact;
@@ -27,6 +27,9 @@ pub const SCHEMA: &[&str] = &[
 ];
 
 pub const SCHEMA_VERSION: i64 = 1;
+
+/// A queue row that fails this many times is quarantined instead of retried forever.
+pub const MAX_ATTEMPTS: i64 = 8;
 
 /// Quarantine, restore, or resolve one entry without altering indexed content.
 /// The caller authenticates the operator. Source records and indexed content are untouched.
@@ -267,12 +270,34 @@ pub fn enqueue_prepared_receipt(
             row.get(0)
         })
         .map_err(map_sqlite)?;
-    tx.execute(
-        "INSERT INTO ingest_queue(source_id, state, next_at, created_at) VALUES(?, 'queued', ?, ?)",
-        params![source_id, now, now],
-    )
-    .map_err(map_sqlite)?;
-    let queue_id = tx.last_insert_rowid();
+    // Coalesce: one waiting row per source. A pass reads the whole current file,
+    // so a second queued row for the same source is pure duplicate work.
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM ingest_queue WHERE source_id=? AND state='queued' ORDER BY id LIMIT 1",
+            [source_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite)?;
+    let queue_id = match existing {
+        Some(id) => {
+            tx.execute(
+                "UPDATE ingest_queue SET next_at=MIN(COALESCE(next_at, ?1), ?1) WHERE id=?2",
+                params![now, id],
+            )
+            .map_err(map_sqlite)?;
+            id
+        }
+        None => {
+            tx.execute(
+                "INSERT INTO ingest_queue(source_id, state, next_at, created_at) VALUES(?, 'queued', ?, ?)",
+                params![source_id, now, now],
+            )
+            .map_err(map_sqlite)?;
+            tx.last_insert_rowid()
+        }
+    };
     tx.commit().map_err(map_sqlite)?;
     Ok(EnqueueReceipt {
         source_id,
@@ -358,7 +383,7 @@ pub fn claim_next(connection: &mut Connection, lease_s: f64) -> Result<Option<Le
             "SELECT q.id, q.source_id, q.attempts, s.path, s.harness, s.project \
              FROM ingest_queue q JOIN sources s ON s.id = q.source_id \
              WHERE q.state IN ('queued', 'failed') AND (q.next_at IS NULL OR q.next_at <= ?) \
-             ORDER BY q.id LIMIT 1",
+             ORDER BY CASE q.state WHEN 'queued' THEN 0 ELSE 1 END, q.id LIMIT 1",
             [now],
             |row| {
                 Ok(Lease {
@@ -380,6 +405,19 @@ pub fn claim_next(connection: &mut Connection, lease_s: f64) -> Result<Option<Le
     tx.execute(
         "UPDATE ingest_queue SET state='leased', lease_until=?, attempts=attempts+1 WHERE id=?",
         params![now + lease_s, lease.queue_id],
+    )
+    .map_err(map_sqlite)?;
+    // This pass reads the whole current file, so any other waiting row for the
+    // same source (left by older builds without enqueue coalescing) is covered.
+    tx.execute(
+        "UPDATE ingest_queue SET state='skipped', finished_at=?1, error=?2, lease_until=NULL \
+         WHERE source_id=?3 AND state='queued' AND id<>?4",
+        params![
+            now,
+            format!("coalesced into queue row {}", lease.queue_id),
+            lease.source_id,
+            lease.queue_id
+        ],
     )
     .map_err(map_sqlite)?;
     tx.execute(
@@ -446,6 +484,30 @@ pub fn finish(
         }
         Outcome::Failed(error) => {
             let attempts = lease.attempts + 1;
+            if attempts >= MAX_ATTEMPTS {
+                // Stop retrying forever: park it for operator triage. The existing
+                // queue_disposition 'restore' action returns it to 'failed'.
+                tx.execute(
+                    "UPDATE ingest_queue SET state='quarantined', error=?, lease_until=NULL WHERE id=?",
+                    params![clip(error), lease.queue_id],
+                )
+                .map_err(map_sqlite)?;
+                tx.execute(
+                    "INSERT INTO memory_events(at,event,actor,source,metadata) VALUES (?1,'queue_quarantine','ingestor',?2,?3)",
+                    params![
+                        now,
+                        lease.path,
+                        json!({"queue_id": lease.queue_id, "attempts": attempts, "reason": "retry limit"}).to_string()
+                    ],
+                )
+                .map_err(map_sqlite)?;
+                tx.execute(
+                    "UPDATE sources SET state='error', error=?, lease_until=NULL WHERE id=?",
+                    params![clip(error), lease.source_id],
+                )
+                .map_err(map_sqlite)?;
+                return tx.commit().map_err(map_sqlite);
+            }
             let delay = 300.min(5 * (1i64 << attempts.min(6)));
             tx.execute(
                 "UPDATE ingest_queue SET state='failed', error=?, next_at=?, lease_until=NULL WHERE id=?",

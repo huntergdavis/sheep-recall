@@ -129,6 +129,82 @@ fn recover_requeues_a_partial_source_from_a_stop() {
 }
 
 #[test]
+fn repeated_enqueue_of_one_source_keeps_one_waiting_row() {
+    let (dir, mut db) = store();
+    let path = sample(&dir, "live.jsonl");
+    for _ in 0..5 {
+        enqueue(&mut db, &path, None, None).expect("enqueue");
+    }
+    assert_eq!(1, count(&db, "ingest_queue", "queued"));
+}
+
+#[test]
+fn claiming_a_source_covers_its_other_waiting_rows() {
+    let (dir, mut db) = store();
+    let path = sample(&dir, "dup.jsonl");
+    enqueue(&mut db, &path, None, None).expect("enqueue");
+    // Rows left by an older build without enqueue coalescing.
+    db.execute(
+        "INSERT INTO ingest_queue(source_id, state, next_at, created_at) \
+         SELECT source_id, 'queued', 0, 0 FROM ingest_queue LIMIT 1",
+        [],
+    )
+    .expect("dup");
+    db.execute(
+        "INSERT INTO ingest_queue(source_id, state, next_at, created_at) \
+         SELECT source_id, 'queued', 0, 0 FROM ingest_queue LIMIT 1",
+        [],
+    )
+    .expect("dup");
+    assert_eq!(3, count(&db, "ingest_queue", "queued"));
+    let lease = claim_next(&mut db, 120.0).expect("claim").expect("lease");
+    assert_eq!(0, count(&db, "ingest_queue", "queued"));
+    assert_eq!(2, count(&db, "ingest_queue", "skipped"));
+    finish(&mut db, &lease, Outcome::Ok, &json!({})).expect("ok");
+    assert!(claim_next(&mut db, 120.0).expect("claim").is_none());
+}
+
+#[test]
+fn queued_work_is_claimed_before_failed_retries() {
+    let (dir, mut db) = store();
+    let old = sample(&dir, "old.jsonl");
+    let new = sample(&dir, "new.jsonl");
+    enqueue(&mut db, &old, None, None).expect("enqueue");
+    let lease = claim_next(&mut db, 120.0).expect("claim").expect("lease");
+    finish(&mut db, &lease, Outcome::Failed("boom"), &json!({})).expect("fail");
+    db.execute("UPDATE ingest_queue SET next_at=0 WHERE state='failed'", [])
+        .expect("age");
+    enqueue(&mut db, &new, None, None).expect("enqueue");
+    let next = claim_next(&mut db, 120.0).expect("claim").expect("lease");
+    assert_eq!(new, next.path);
+}
+
+#[test]
+fn a_row_is_quarantined_at_the_retry_limit() {
+    let (dir, mut db) = store();
+    let path = sample(&dir, "bad.jsonl");
+    enqueue(&mut db, &path, None, None).expect("enqueue");
+    for _ in 0..MAX_ATTEMPTS {
+        db.execute("UPDATE ingest_queue SET next_at=0", [])
+            .expect("age");
+        let lease = claim_next(&mut db, 120.0).expect("claim").expect("lease");
+        finish(&mut db, &lease, Outcome::Failed("boom"), &json!({})).expect("fail");
+    }
+    assert_eq!(1, count(&db, "ingest_queue", "quarantined"));
+    assert_eq!(0, count(&db, "ingest_queue", "failed"));
+    db.execute("UPDATE ingest_queue SET next_at=0", []).expect("age");
+    assert!(claim_next(&mut db, 120.0).expect("claim").is_none());
+    let events: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM memory_events WHERE event='queue_quarantine' AND actor='ingestor'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("events");
+    assert_eq!(1, events);
+}
+
+#[test]
 fn failure_backs_off_and_success_records_an_event() {
     let (dir, mut db) = store();
     let path = sample(&dir, "f.jsonl");

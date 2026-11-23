@@ -291,7 +291,7 @@ pub(crate) fn ingest_jsonl_classified<W: MemoryWrite>(
                  chunk_count: &mut usize|
      -> Result<(), IngestFailure> {
         if !pending.chunks.is_empty() {
-            *chunk_count += connection.insert_chunks(
+            let inserted = connection.insert_chunks(
                 session_id,
                 &pending.chunks,
                 pending.role,
@@ -299,8 +299,14 @@ pub(crate) fn ingest_jsonl_classified<W: MemoryWrite>(
                 pending.at,
                 None,
             )?;
+            *chunk_count += inserted;
             pending.chunks.clear();
-            throttle.after_flush(should_stop)?;
+            // The throttle yields to readers after a write. A re-read of an
+            // already-ingested prefix writes nothing, so it must not sleep: on a
+            // large live transcript that sleep dominated every pass.
+            if inserted > 0 {
+                throttle.after_flush(should_stop)?;
+            }
         }
         Ok(())
     };
