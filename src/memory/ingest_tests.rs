@@ -192,7 +192,8 @@ fn a_row_is_quarantined_at_the_retry_limit() {
     }
     assert_eq!(1, count(&db, "ingest_queue", "quarantined"));
     assert_eq!(0, count(&db, "ingest_queue", "failed"));
-    db.execute("UPDATE ingest_queue SET next_at=0", []).expect("age");
+    db.execute("UPDATE ingest_queue SET next_at=0", [])
+        .expect("age");
     assert!(claim_next(&mut db, 120.0).expect("claim").is_none());
     let events: i64 = db
         .query_row(
